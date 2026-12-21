@@ -3411,6 +3411,245 @@ static int dt_setup_sio(void)
     return 0;
 }
 
+/* The ANE coprocessors run an iBoot-preloaded image from the carveouts
+ * their ADT segment-ranges declare, like the other ASC coprocessors.
+ * Device trees hand them to the kernel one of two ways: named
+ * reserved-memory placeholders the loader fills, renames and enables
+ * (t8152-j873-ane.dtsi), or no declarations at all, in which case the
+ * segments are reserved the generic ASC way. */
+
+static u64 fdt_unit_addr(const char *name)
+{
+    const char *at = name ? strrchr(name, '@') : NULL;
+    u64 addr = 0;
+
+    if (!at || !at[1])
+        return 0;
+    for (const char *p = at + 1; *p; p++) {
+        u32 d;
+        if (*p >= '0' && *p <= '9')
+            d = *p - '0';
+        else if (*p >= 'a' && *p <= 'f')
+            d = *p - 'a' + 10;
+        else if (*p >= 'A' && *p <= 'F')
+            d = *p - 'A' + 10;
+        else
+            return 0;
+        addr = (addr << 4) | d;
+    }
+    return addr;
+}
+
+/* Fill, rename and enable predeclared reserved-memory placeholders
+ * listed in the device node's memory-region (segment index maps to
+ * phandle index, e.g. firmware-text, firmware-data). */
+static int dt_fill_asc_fw_placeholders(const fdt32_t *regions, int resv_node,
+                                       const struct adt_segment_ranges *seg, u32 num_segs)
+{
+    int addr_cells = fdt_address_cells(dt, resv_node);
+    int size_cells = fdt_size_cells(dt, resv_node);
+    if (addr_cells < 1 || addr_cells > 2 || size_cells < 1 || size_cells > 2)
+        return -1;
+
+    /* `regions` points into dt; the fdt_set_name/fdt_setprop calls below
+     * can relocate the struct block, so snapshot the phandles first. */
+    fdt32_t *phandles = malloc(num_segs * sizeof(fdt32_t));
+    if (!phandles)
+        return -1;
+    memcpy(phandles, regions, num_segs * sizeof(fdt32_t));
+
+    int ret = 0;
+    for (u32 i = 0; i < num_segs && !ret; i++) {
+        int mem = fdt_node_offset_by_phandle(dt, fdt32_ld(&phandles[i]));
+        if (mem < 0) {
+            printf("FDT: ane memory-region phandle 0x%x unresolved\n",
+                   fdt32_ld(&phandles[i]));
+            ret = -1;
+            break;
+        }
+
+        int rlen = 0;
+        const fdt32_t *reg = fdt_getprop(dt, mem, "reg", &rlen);
+        if (!reg || !rlen) {
+            ret = -1;
+            break;
+        }
+        bool empty = true;
+        for (int c = 0; c < rlen / 4; c++)
+            if (reg[c]) {
+                empty = false;
+                break;
+            }
+        if (!empty) /* already populated */
+            continue;
+
+        u64 phys = seg[i].phys;
+        size_t seg_size = seg[i].size;
+        if (seg_size & (SZ_16K - 1))
+            seg_size = ALIGN_UP(seg_size, SZ_16K);
+
+        fdt32_t cells[4] = {0};
+        int n = 0;
+        if (addr_cells == 2)
+            cells[n++] = cpu_to_fdt32(phys >> 32);
+        cells[n++] = cpu_to_fdt32((u32)phys);
+        if (size_cells == 2)
+            cells[n++] = cpu_to_fdt32(seg_size >> 32);
+        cells[n++] = cpu_to_fdt32((u32)seg_size);
+        if (fdt_setprop(dt, mem, "reg", cells, n * sizeof(fdt32_t)) < 0) {
+            ret = -1;
+            break;
+        }
+
+        /* Rename from <name>@0 to <name>@<phys> so the unit address
+         * matches the populated reg. */
+        const char *old = fdt_get_name(dt, mem, NULL);
+        if (!old) {
+            ret = -1;
+            break;
+        }
+        const char *at = strrchr(old, '@');
+        size_t prefix = at ? (size_t)(at - old) : strlen(old);
+        char node_name[64];
+        if (prefix >= sizeof(node_name) - 24) {
+            ret = -1;
+            break;
+        }
+        memcpy(node_name, old, prefix);
+        snprintf(node_name + prefix, sizeof(node_name) - prefix, "@%lx", phys);
+        if (fdt_set_name(dt, mem, node_name) < 0 ||
+            fdt_setprop_string(dt, mem, "status", "okay") < 0)
+            ret = -1;
+    }
+
+    free(phandles);
+    return ret;
+}
+
+static int dt_setup_ane(void)
+{
+    int armio = adt_path_offset(adt, "/arm-io");
+    if (armio < 0)
+        return 0;
+
+    int child = armio;
+    ADT_FOREACH_CHILD(adt, child)
+    {
+        const char *name = adt_get_name(adt, child);
+        if (!name || strncmp(name, "ane", 3) != 0 ||
+            (name[3] != '\0' && (name[3] < '0' || name[3] > '9')))
+            continue;
+
+        /* Only stage segments iBoot actually preloaded. */
+        u32 preloaded = 0;
+        if (ADT_GETPROP(adt, child, "pre-loaded", &preloaded) == sizeof(preloaded) &&
+            preloaded != 1)
+            continue;
+
+        /* segment-ranges live on the iop nub when it exists, else on
+         * the device node itself. */
+        char dev_path[48], nub_path[80];
+        snprintf(dev_path, sizeof(dev_path), "/arm-io/%s", name);
+        snprintf(nub_path, sizeof(nub_path), "%s/iop-%s-nub", dev_path, name);
+
+        const char *seg_path;
+        int seg_node, nub = adt_path_offset(adt, nub_path);
+        if (nub >= 0 && adt_getprop(adt, nub, "segment-ranges", NULL)) {
+            seg_path = nub_path;
+            seg_node = nub;
+        } else if (adt_getprop(adt, child, "segment-ranges", NULL)) {
+            seg_path = dev_path;
+            seg_node = child;
+        } else {
+            continue;
+        }
+
+        u32 seg_len = 0;
+        const struct adt_segment_ranges *seg =
+            adt_getprop(adt, seg_node, "segment-ranges", &seg_len);
+        if (!seg || !seg_len || seg_len % sizeof(*seg))
+            continue;
+        u32 num_segs = seg_len / sizeof(*seg);
+
+        /* Reject records whose phys is outside the iBoot carveout
+         * window [dram-base, phys_base) or unaligned — a wild phys
+         * would put reserved-memory over live kernel RAM. Mirrors
+         * the ave bounds check; skips the engine when dram-base is
+         * absent rather than trusting the record. */
+        u64 dram_base = 0;
+        int chosen = adt_path_offset(adt, "/chosen");
+        bool bounds_known =
+            chosen >= 0 &&
+            ADT_GETPROP(adt, chosen, "dram-base", &dram_base) == sizeof(dram_base);
+        bool bad = !bounds_known;
+        for (u32 i = 0; i < num_segs && !bad; i++) {
+            u64 span = ALIGN_UP((u64)seg[i].size, SZ_16K);
+            bad = !seg[i].size || !seg[i].phys ||
+                  (seg[i].phys & (SZ_16K - 1)) ||
+                  seg[i].phys > UINT64_MAX - span ||
+                  seg[i].phys < dram_base ||
+                  seg[i].phys + span > cur_boot_args.phys_base;
+            for (u32 j = 0; j < i && !bad; j++) {
+                u64 span_j = ALIGN_UP((u64)seg[j].size, SZ_16K);
+                bad = seg[i].phys < seg[j].phys + span_j &&
+                      seg[j].phys < seg[i].phys + span;
+            }
+        }
+        if (bad)
+            continue;
+
+        /* The ADT reg is bus-relative; translate through /arm-io
+         * ranges to the physical address the FDT unit address carries. */
+        int path[3] = {armio, child, 0};
+        u64 base = 0;
+        if (adt_get_reg(adt, path, "reg", 0, &base, NULL) < 0 || !base)
+            continue;
+
+        /* Re-resolve per engine: an earlier engine's edits under
+         * /reserved-memory relocate the FDT struct block and leave a
+         * cached offset dangling. /soc may be absent entirely. */
+        int soc = fdt_path_offset(dt, "/soc");
+        int resv_node = fdt_path_offset(dt, "/reserved-memory");
+        if (soc < 0)
+            continue;
+
+        /* FDT node names vary across device trees (ane@,
+         * neural-processor@); the unit address is the stable key. */
+        int fdt_node = -1, node;
+        fdt_for_each_subnode(node, dt, soc)
+        {
+            if (fdt_unit_addr(fdt_get_name(dt, node, NULL)) == base) {
+                fdt_node = node;
+                break;
+            }
+        }
+        if (fdt_node < 0)
+            continue;
+
+        int mlen = 0;
+        const fdt32_t *regions = fdt_getprop(dt, fdt_node, "memory-region", &mlen);
+        if (regions && mlen > 0 && resv_node >= 0) {
+            if (mlen != (int)(num_segs * sizeof(fdt32_t))) {
+                printf("FDT: %s@%lx memory-region has %d entries for %u ADT segments\n",
+                       name, base, mlen / 4, num_segs);
+                continue;
+            }
+            if (dt_fill_asc_fw_placeholders(regions, resv_node, seg, num_segs))
+                return -1;
+        } else {
+            char fdt_path[96];
+            snprintf(fdt_path, sizeof(fdt_path), "/soc/%s",
+                     fdt_get_name(dt, fdt_node, NULL));
+            /* The DARTs are static topology: the device addresses the
+             * segments at their declared iova. */
+            if (dt_reserve_asc_firmware(seg_path, NULL, fdt_path, false, 0))
+                return -1;
+        }
+    }
+
+    return 0;
+}
+
 struct isp_segment_ranges {
     u64 phys;
     u64 iova;
@@ -4088,6 +4327,8 @@ int kboot_prepare_dt(void *fdt)
     if (dt_disable_missing_devs("i2c", "i2c@", 8, 0))
         return -1;
     if (dt_setup_sio())
+        return -1;
+    if (dt_setup_ane())
         return -1;
     u64 isp_heap_phys, isp_heap_iova, isp_heap_size;
     if ((chip_id != T8140 || !isp_get_heap(&isp_heap_phys, &isp_heap_iova, &isp_heap_size)) &&
