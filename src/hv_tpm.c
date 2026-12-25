@@ -59,10 +59,10 @@
  * handshake -- the path edk2 actually exercises.
  */
 #define INTF_ID_VALUE                                                                              \
-    ((1 << 0) |  /* InterfaceType   = CRB */                                                       \
-     (1 << 4) |  /* InterfaceVersion = 1  */                                                       \
-     (1 << 14) | /* CapCRB               */                                                        \
-     (1 << 16))  /* InterfaceSelector = CRB */
+    ((1 << 0) |  /* InterfaceType      = CRB */                                                    \
+     (1 << 4) |  /* InterfaceVersion  = 1  */                                                      \
+     (1 << 14) | /* CapCRB                */                                                       \
+     (1 << 17))  /* InterfaceSelector = CRB */
 
 /* TPM 2.0 wire header: tag(2) size(4) commandCode/responseCode(4), big-
  * endian. The validation rules below are the host-tested contract from the
