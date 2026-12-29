@@ -8,7 +8,7 @@ from ..proxy import IODEV, START, EVENT, EXC, EXC_RET, ExcInfo
 from ..utils import *
 from ..sysreg import *
 from ..macho import MachO
-from ..adt import load_adt
+from ..adt import ADTNodeStruct, load_adt
 from .. import xnutools, shell
 
 from .gdbserver import *
@@ -129,6 +129,7 @@ class HV(Reloadable):
         self.tpm_dev = None
         self.tpm_profile = None
         self.tpm_engine = None
+        self.tpm_base = None
         self.xfer_dev = None
         self.xfer_transport = None
         self.xfer_base = None
@@ -1437,9 +1438,88 @@ class HV(Reloadable):
 
         self.p.exit(0)
 
+    @staticmethod
+    def _mmio_reserved(maps):
+        """True if a mmio_maps entry is more than HV.init()'s baseline HW."""
+        return any(
+            ident != "HW" or entry[0] != TraceMode.OFF
+            for ident, entry in maps.items())
+
+    def _chosen_tpm_base_window(self):
+        try:
+            raw = self.adt["/chosen"].getprop("aura,tpm-base")
+        except (KeyError, TypeError, AttributeError):
+            return None
+        if isinstance(raw, int) and not isinstance(raw, bool):
+            base = raw
+        elif isinstance(raw, (bytes, bytearray)) and len(raw) == 8:
+            base = struct.unpack("<Q", raw)[0]
+        else:
+            return None
+        if base <= 0 or (base & 0xfff) or base + 0x1000 > (1 << 44):
+            return None
+        return irange(base, 0x1000)
+
+    def _stage2_ipa_limit(self):
+        u = getattr(self, "u", None)
+        if u is not None:
+            try:
+                parange = int(u.mrs(ID_AA64MMFR0_EL1)) & 0xf
+                pa_bits = (32, 36, 40, 42, 44, 48, 52)[parange]
+                return 1 << min(44, pa_bits)
+            except (AttributeError, IndexError, OSError, TypeError, ValueError):
+                pass
+        return 1 << 36
+
+    def _guest_ram_window(self):
+        ram_base = getattr(self, "ram_base", None)
+        ram_size = getattr(self, "ram_size", None)
+        if ram_base is None or ram_size is None:
+            ba = getattr(getattr(self, "u", None), "ba", None)
+            if ba is None:
+                return None
+            try:
+                ram_base = int(ba.phys_base) & ~0xffffffff
+                ram_size = int(ba.mem_size_actual)
+            except (AttributeError, TypeError, ValueError):
+                return None
+        if not ram_size:
+            return None
+        return irange(ram_base, ram_size)
+
+    def alloc_guest_mmio_base(self, size, alignment=0x4000):
+        """First free guest MMIO window that no ADT device or tracer uses.
+
+        alloc_mmio_base() only walks the ADT. Devices with no ADT node (the
+        TPM CRB, the xfer doorbell) are invisible to it, so a second default
+        allocation could hand out the same page. Skip every non-baseline
+        mmio_maps reservation and /chosen/aura,tpm-base as well; HV.init()'s
+        baseline "HW"/TraceMode.OFF /arm-io tracer is not a reservation.
+        """
+        span = usable_mmio_range(self.adt)
+        la = self.adt.build_addr_lookup()
+        reserved = [
+            zone for zone, maps in self.mmio_maps.items()
+            if self._mmio_reserved(maps)
+        ]
+        tpm_window = self._chosen_tpm_base_window()
+        if tpm_window is not None:
+            reserved.append(tpm_window)
+        for zone, devs in la.populate(span):
+            if len(devs) != 0:
+                continue
+            base = align_up(zone.start, alignment)
+            while zone.stop >= base + size:
+                window = range(base, base + size)
+                if not any(window.start < r.stop and r.start < window.stop
+                           for r in reserved):
+                    return base
+                base += alignment
+        return None
+
     def attach_virtio(self, dev, base=None, irq=None, verbose=False):
         if base is None:
-            base = alloc_mmio_base(self.adt, 0x1000)
+            base = self.alloc_guest_mmio_base(0x1000)
         if irq is None:
             irq = alloc_aic_irq(self.adt)
 
@@ -1491,8 +1571,14 @@ class HV(Reloadable):
         No ADT node is created, deliberately. Unlike virtio -- which Linux
         must discover through the device tree -- the TPM is found by Windows
         purely through ACPI: the TPM2 table's AddressOfControlArea and the
-        MSFT0101 device's _CRS. Mu is told the base out of band, so inventing
-        an ADT node here would describe the device to an OS that never looks.
+        MSFT0101 device's _CRS. Mu is told the base out of band through
+        /chosen/aura,tpm-base, which this method publishes as explicit 8-byte
+        little-endian data (never a Python int: adt.build_prop() would encode
+        a value below 4 GiB in 4 bytes).
+
+        Must be called before hv.start(): start() uploads the ADT to the
+        guest, so a property added afterwards would never reach Mu. Calling
+        it after start raises without touching the ADT, the CRB or an engine.
 
         Engine selection, fail-closed at every step:
 
@@ -1512,49 +1598,216 @@ class HV(Reloadable):
         BEFORE the CRB is mapped: if either refuses, this raises and the
         guest boots with no TPM at all -- byte-identical to today. That is
         the loud path; a TPM that silently forgot its state would cost a
-        BitLocker recovery prompt with no diagnostic pointing here.
+        BitLocker recovery prompt with no diagnostic pointing here. On any
+        failure, the swtpm engine and profile opened by this call are stopped
+        and closed; a caller-supplied engine stays with its caller. The ADT
+        property exists only after every step succeeded.
 
-        Returns the base so the caller can hand it to the firmware builder;
-        the control area Mu must publish is base + 0x40, NOT base.
+        Returns the base. The control area Mu publishes is base + 0x40, NOT
+        base.
         """
-        if base is None:
-            base = self.alloc_mmio_base(self.adt, 0x1000)
+        if getattr(self, "started", False):
+            raise RuntimeError(
+                "attach_tpm() must be called before hv.start(): the ADT is "
+                "already uploaded, so /chosen/aura,tpm-base would never "
+                "reach Mu")
 
-        if base & 0xfff:
-            raise ValueError(f"TPM base 0x{base:x} is not locality-aligned")
+        if profile is not None and engine is not None:
+            raise ValueError(
+                "attach_tpm(): pass either profile or engine, not both")
+
+        try:
+            chosen = self.adt["/chosen"]
+        except (KeyError, TypeError) as exc:
+            raise RuntimeError(
+                "attach_tpm(): the ADT has no /chosen node for "
+                "/chosen/aura,tpm-base") from exc
+
+        # EL2 supports one CRB and has no unmap request, so a second attach
+        # would orphan the first mapping, engine and property.
+        if (getattr(self, "tpm_base", None) is not None
+                or getattr(self, "tpm_dev", None) is not None
+                or getattr(self, "tpm_engine", None) is not None
+                or getattr(self, "tpm_profile", None) is not None
+                or chosen.getprop("aura,tpm-base") is not None):
+            raise RuntimeError(
+                "attach_tpm(): a TPM CRB is already attached; only one CRB "
+                "per guest is supported")
+
+        if base is None:
+            base = self.alloc_guest_mmio_base(0x1000)
+            if base is None:
+                raise ValueError(
+                    "attach_tpm(): no free MMIO window for the TPM CRB")
+        self._check_tpm_base(base)
+        # Pack now so an out-of-range base fails before any side effect.
+        prop_bytes = struct.pack("<Q", base)
 
         tpm_dev = None
-        if profile is not None or engine is not None:
-            tpm_host = load_tpm_host()
-            if engine is None:
-                self.tpm_profile = tpm_host.TpmProfile(profile) \
-                    .open(create=create)  # loud on corruption/mismatch
-                engine = tpm_host.SwtpmEngine(self.tpm_profile.dir)
-                engine.start()
-            # Liveness probe (GetCapability): proves a TPM 2.0 engine parses
-            # commands without consuming the guest's own Startup transition.
-            tpm_host.probe(engine)
-            self.tpm_engine = engine
-            tpm_dev = TpmHostDevice(engine, tpm_host, verbose=verbose)
+        tpm_host = None
+        tpm_profile = None
+        active_engine = engine
+        engine_started = False
+        tracer_added = False
+        prop_set = False
+        published = False
+        try:
+            if profile is not None or active_engine is not None:
+                tpm_host = load_tpm_host()
+                if active_engine is None:
+                    tpm_profile = tpm_host.TpmProfile(profile) \
+                        .open(create=create)  # loud on corruption/mismatch
+                    active_engine = tpm_host.SwtpmEngine(tpm_profile.dir)
+                    active_engine.start()
+                    engine_started = True
+                # Liveness probe (GetCapability): proves a TPM 2.0 engine parses
+                # commands without consuming the guest's own Startup transition.
+                tpm_host.probe(active_engine)
+                tpm_dev = TpmHostDevice(active_engine, tpm_host, verbose=verbose)
 
-        mode = 1 if tpm_dev is not None else 0
-        print(f"Adding TPM CRB @ 0x{base:x} (control area 0x{base + 0x40:x}, "
-              f"engine={'host' if mode else 'none/RC_FAILURE'})")
-        if self.p.hv_map_tpm(base, mode) < 0:
-            raise Exception("hv_map_tpm failed")
+            mode = 1 if tpm_dev is not None else 0
+            print(f"Adding TPM CRB @ 0x{base:x} (control area 0x{base + 0x40:x}, "
+                  f"engine={'host' if mode else 'none/RC_FAILURE'})")
 
-        # Registered only after the map succeeded, so a failed map cannot
-        # leave a handler answering for a device that does not exist.
-        self.tpm_dev = tpm_dev
+            # Python-side reservations first: both can be rolled back. The
+            # EL2 mapping has no unmap request, so hv_map_tpm() is the last
+            # step that can fail: if it does, no tracer, no property and no
+            # registered state stay behind, and Mu never learns about a TPM.
+            # RESERVED, not a tracer: the EL2 hook owns every access in this page,
+            # and a tracer would fight it for the same faults.
+            self.add_tracer(irange(base, 0x1000), "TPM", TraceMode.RESERVED)
+            tracer_added = True
 
-        # RESERVED, not a tracer: the EL2 hook owns every access in this page,
-        # and a tracer would fight it for the same faults.
-        self.add_tracer(irange(base, 0x1000), "TPM", TraceMode.RESERVED)
-        self.tpm_base = base
-        return base
+            # Mu finds the CRB through /chosen/aura,tpm-base. ADTNode maps
+            # '_' to '-', so this is /chosen/aura,tpm-base.
+            setattr(chosen, "aura,tpm_base", prop_bytes)
+            prop_set = True
+
+            if self.p.hv_map_tpm(base, mode) < 0:
+                raise Exception("hv_map_tpm failed")
+
+            # Registered only after everything succeeded, so a failed attach
+            # cannot leave a handler or partial state behind.
+            self.tpm_dev = tpm_dev
+            self.tpm_engine = active_engine
+            self.tpm_profile = tpm_profile
+            self.tpm_base = base
+            published = True
+            return base
+        finally:
+            if not published:
+                if prop_set:
+                    try:
+                        delattr(chosen, "aura,tpm_base")
+                    except Exception as exc:
+                        print("attach_tpm: property rollback failed during "
+                              f"error cleanup: {exc}")
+                if tracer_added:
+                    try:
+                        self.del_tracer(irange(base, 0x1000), "TPM")
+                    except Exception as exc:
+                        print("attach_tpm: tracer rollback failed during "
+                              f"error cleanup: {exc}")
+                if engine_started and active_engine is not None:
+                    try:
+                        active_engine.stop()
+                    except Exception as exc:
+                        print("attach_tpm: engine stop failed during error "
+                              f"cleanup: {exc}")
+                if tpm_profile is not None:
+                    try:
+                        tpm_profile.close()
+                    except Exception as exc:
+                        print("attach_tpm: profile close failed during error "
+                              f"cleanup: {exc}")
+
+    def _check_tpm_base(self, base):
+        """Reject a caller-chosen TPM base that cannot work in this guest.
+
+        The page must be a 4 KiB aligned address inside the 44-bit stage-2
+        IPA space, inside the guest's arm-io MMIO window (never in RAM or
+        below it), clear of every ADT device and clear of every MMIO window
+        already reserved in mmio_maps.
+        """
+        ipa_limit = self._stage2_ipa_limit()
+        if (
+            not isinstance(base, int)
+            or isinstance(base, bool)
+            or base <= 0
+            or (base & 0xfff)
+            or base + 0x1000 > ipa_limit
+        ):
+            raise ValueError(
+                f"TPM base {base!r} is not a nonzero 4 KiB aligned page "
+                f"inside the {ipa_limit.bit_length() - 1}-bit stage-2 IPA space")
+        span = usable_mmio_range(self.adt)
+        if base < span.start or base + 0x1000 > span.stop:
+            raise ValueError(
+                f"TPM base 0x{base:x} is outside the guest MMIO window "
+                f"0x{span.start:x}-0x{span.stop:x}")
+        window = range(base, base + 0x1000)
+        ram_window = self._guest_ram_window()
+        if (ram_window is not None and window.start < ram_window.stop
+                and ram_window.start < window.stop):
+            raise ValueError(
+                f"TPM base 0x{base:x} overlaps guest RAM "
+                f"0x{ram_window.start:x}-0x{ram_window.stop:x}")
+        la = self.adt.build_addr_lookup()
+        for zone, devs in la.overlaps(window):
+            if devs:
+                raise ValueError(
+                    f"TPM base 0x{base:x} overlaps ADT device {devs[0][0]} "
+                    f"at 0x{zone.start:x}")
+        for zone, maps in self.mmio_maps.overlaps(window):
+            if self._mmio_reserved(maps):
+                raise ValueError(
+                    f"TPM base 0x{base:x} overlaps an existing MMIO window "
+                    f"at 0x{zone.start:x}")
+
+    def verify_tpm_base_property(self, base):
+        """Verify /chosen/aura,tpm-base in the ADT start() will upload.
+
+        Mu's TPM ACPI publisher accepts only /chosen/aura,tpm-base with
+        exactly 8 little-endian bytes holding the 4 KiB-aligned locality page
+        base. Rebuild the ADT before hv.start() uploads it and require that
+        exact property, so a launcher never starts Mu without the handoff.
+        """
+        ipa_limit = self._stage2_ipa_limit()
+        if (
+            not isinstance(base, int)
+            or isinstance(base, bool)
+            or base <= 0
+            or (base & 0xfff)
+            or base + 0x1000 > ipa_limit
+        ):
+            raise ValueError(
+                f"TPM base {base!r} is not a nonzero 4 KiB aligned address")
+        expected = struct.pack("<Q", base)
+        root = ADTNodeStruct.parse(self.adt.build())
+        for child in root.children:
+            props = {p.name.rstrip("\0"): p for p in child.properties}
+            name = props.get("name")
+            if name is None or name.value.rstrip(b"\0") != b"chosen":
+                continue
+            prop = props.get("aura,tpm-base")
+            if prop is None:
+                raise RuntimeError(
+                    "ADT has no /chosen/aura,tpm-base for Mu's TPM publisher")
+            if prop.size != 8 or prop.value != expected:
+                raise RuntimeError(
+                    "/chosen/aura,tpm-base is not the expected 8-byte "
+                    f"little-endian base 0x{base:x}: got {prop.size} bytes "
+                    f"{prop.value.hex()}")
+            return base
+        raise RuntimeError("ADT has no /chosen node for /chosen/aura,tpm-base")
 
     def detach_tpm_engine(self):
-        """Stop the host engine and mark the NV store cleanly closed."""
+        """Stop the host engine and mark the NV store cleanly closed.
+
+        The ADT property and the EL2 mapping stay: the CRB still enumerates
+        and answers every command with TPM_RC_FAILURE, which is the honest
+        state for a TPM whose engine is gone.
+        """
         if self.tpm_engine is not None:
             try:
                 self.tpm_engine.stop()
@@ -1667,7 +1920,7 @@ class HV(Reloadable):
 
         if base is None:
             env = os.environ.get("M1N1_HV_XFER_BASE")
-            base = int(env, 0) if env else alloc_mmio_base(self.adt, HV_XFER_REGS_SIZE)
+            base = int(env, 0) if env else self.alloc_guest_mmio_base(HV_XFER_REGS_SIZE)
         if base is None:
             raise Exception("no free MMIO window for the xfer doorbell")
         if base % HV_XFER_REGS_SIZE:

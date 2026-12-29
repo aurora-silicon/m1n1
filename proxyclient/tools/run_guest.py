@@ -16,6 +16,12 @@ parser.add_argument('-c', '--command', action="append", default=[])
 parser.add_argument('--abort-on-script-error', action="store_true",
                     help="exit instead of entering the guest shell when a preload script/command fails")
 parser.add_argument('-S', '--shell', action="store_true")
+parser.add_argument('--attach-tpm', action='store_true',
+                    help='Attach the emulated TPM 2.0 CRB before hv.start()')
+parser.add_argument('--tpm-profile', type=pathlib.Path,
+                    help='swtpm profile directory; implies --attach-tpm')
+parser.add_argument('--tpm-create', action='store_true',
+                    help='Create a fresh swtpm profile (requires --tpm-profile)')
 parser.add_argument('-e', '--hook-exceptions', action="store_true")
 parser.add_argument('-d', '--debug-xnu', action="store_true")
 parser.add_argument('-l', '--logfile', type=pathlib.Path)
@@ -35,6 +41,8 @@ parser.add_argument('-v', '--volume', type=volumespec, action='append',
 parser.add_argument('payload', type=pathlib.Path)
 parser.add_argument('boot_args', default=[], nargs="*")
 args = parser.parse_args()
+if args.tpm_create and args.tpm_profile is None:
+    parser.error("--tpm-create requires --tpm-profile")
 
 from m1n1.proxy import *
 from m1n1.proxyutils import *
@@ -148,7 +156,17 @@ for i in args.command:
 if args.shell:
     run_shell(hv.shell_locals, "Entering hypervisor shell. Type ^D to start the guest.")
 
-hv.start()
+try:
+    if args.attach_tpm or args.tpm_profile is not None:
+        tpm_base = hv.attach_tpm(
+            profile=args.tpm_profile, create=args.tpm_create)
+        hv.verify_tpm_base_property(tpm_base)
+        print(f"TPM handoff: /chosen/aura,tpm-base = 0x{tpm_base:x} "
+              "verified for Mu")
+
+    hv.start()
+finally:
+    hv.detach_tpm_engine()
 
 run_shell(hv.shell_locals, "Hypervisor exited. Entering shell.")
 

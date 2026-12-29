@@ -85,7 +85,22 @@ firmware.
 
 TPM is attached only through `hv.attach_tpm(...)`; no attachment means no CRB
 mapping.  A refused or corrupt host store fails loud instead of presenting a
-TPM that can lose state.
+TPM that can lose state.  `attach_tpm()` records the locality page base in
+`/chosen/aura,tpm-base` as explicit 8-byte little-endian data for Mu's
+TPM2/MSFT0101 publisher, and must run before `hv.start()` (which uploads the
+ADT).  A failed attach publishes nothing, so the guest sees no TPM rather than
+a half-configured one.  One CRB per guest: a second `attach_tpm()` is refused.
+A default base skips every real reservation in `mmio_maps` (the baseline
+`HW`/`TraceMode.OFF` `/arm-io` tracer is not a reservation) and
+`/chosen/aura,tpm-base` (default allocations for virtio, the TPM and the xfer
+doorbell never collide).  A caller-chosen base must be a plain int, 4 KiB
+aligned, inside the guest's stage-2 IPA range and arm-io MMIO window, clear of
+guest RAM, ADT devices and existing MMIO reservations.  `run_guest.py` adds
+`--attach-tpm`, `--tpm-profile PROFILE` and `--tpm-create`; before `hv.start()`
+it attaches the CRB, verifies the serialized `/chosen/aura,tpm-base` 8-byte
+little-endian value with `verify_tpm_base_property()`, and always calls
+`detach_tpm_engine()` in a `finally` block.  The j414s Windows launcher passes
+`--attach-tpm` to this path.
 
 ## Media profile
 
