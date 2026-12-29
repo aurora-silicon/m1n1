@@ -248,7 +248,9 @@ static bool handle_tpm(struct exc_info *ctx, u64 addr, u64 *val, bool write, int
      */
     if (addr >= TPM_DATA_BUFFER) {
         u64 off = addr - TPM_DATA_BUFFER;
-        int n = width;
+        /* width is log2 of the access size in bytes (see hv_vgic.c,
+         * hv_xfer.c): byte accesses arrive as 0, not 1. */
+        int n = 1 << width;
 
         if (n < 1 || n > 8 || off + (u64)n > TPM_DATA_SIZE)
             return false;
