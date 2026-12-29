@@ -60,7 +60,7 @@ class T8142PmuContractTests(unittest.TestCase):
 
     def test_el1_undefined_sysregs_are_forwarded_to_the_same_el2_backend(self) -> None:
         self.assertIn("HV_SYSREG_ASSIST_CALL_MAGIC", EXC)
-        self.assertIn("static bool hv_handle_t8142_sysreg_assist(", EXC)
+        self.assertIn("bool hv_handle_t8142_sysreg_assist(", EXC)
         self.assertIn("hv_handle_t8142_pmu(reg, is_read, rt, regs)", EXC)
         smc = EXC[EXC.index("static bool hv_handle_smc(") :]
         assist = smc.index("ctx->regs[0] == HV_SYSREG_ASSIST_CALL_MAGIC")
@@ -69,7 +69,14 @@ class T8142PmuContractTests(unittest.TestCase):
         self.assertIn("handled forwarded EL1 sysreg instruction", smc)
         self.assertIn("case ESR_EC_HVC:", smc)
         hvc = smc[smc.index("case ESR_EC_HVC:") :]
-        self.assertLess(hvc.index("handled = hv_handle_smc(ctx);"), hvc.index("case ESR_EC_IMPDEF:"))
+        # HVC dispatch runs hv_handle_smc() (now chained behind the T8142
+        # undefined-instruction trampoline, commit b2ba3680) before any
+        # ESR_EC_IMPDEF handling in the same dispatcher.
+        self.assertLess(
+            hvc.index("hv_handle_smc(ctx);"),
+            hvc.index("case ESR_EC_IMPDEF:"),
+        )
+        self.assertIn("hv_handle_t8142_undef_trampoline(ctx) || hv_handle_smc(ctx)", hvc)
         self.assertIn("if (ec != ESR_EC_HVC)", smc)
 
     def test_exception_hook_tracks_the_real_boot_cpu(self) -> None:
