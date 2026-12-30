@@ -20,6 +20,7 @@
 
 #include "hv.h"
 #include "hv_vgic.h"
+#include "hv_gic_priority.h"
 #include "assert.h"
 #include "hv_aic_alias.h"
 #include "cpu_regs.h"
@@ -708,16 +709,14 @@ static bool handle_vgic_dist_access(struct exc_info *ctx, u64 addr, u64 *val, bo
             // halfword or doubleword write updates exactly the bytes it covers.
             //
             u32 first_intid = (u32)(relative_addr - GIC_DIST_IPRIORITYR0);
+            if (!gic_priority_write_bytes((u8 *)distributor->gicd_interrupt_priority_regs,
+                                          first_intid,
+                                          sizeof(distributor->gicd_interrupt_priority_regs),
+                                          val, width))
+                return false;
             u32 nbytes = 1u << width;
-            u8 *prio = (u8 *)distributor->gicd_interrupt_priority_regs;
-
-            for (u32 i = 0; i < nbytes; i++) {
-                if ((first_intid + i) >= sizeof(distributor->gicd_interrupt_priority_regs))
-                    break;
-                prio[first_intid + i] = (u8)(*val >> (8 * i));
-            }
             vgic_log("HV vGIC DEBUG [INFO] [Distributor]: interrupt priority INTID %d..%d = 0x%llx\n",
-                     first_intid, first_intid + nbytes - 1, *val);
+                     first_intid, first_intid + nbytes - 1, val[0]);
             register_handled = true;
         }
         else if ( (register_handled == false) && (relative_addr >= GIC_DIST_ITARGETSR0) && (relative_addr <= GIC_DIST_ITARGETSR254) ) {
@@ -880,18 +879,14 @@ static bool handle_vgic_dist_access(struct exc_info *ctx, u64 addr, u64 *val, bo
             // see the write path for why the sub-word offset is load-bearing.
             //
             u32 first_intid = (u32)(relative_addr - GIC_DIST_IPRIORITYR0);
+            if (!gic_priority_read_bytes((const u8 *)distributor->gicd_interrupt_priority_regs,
+                                         first_intid,
+                                         sizeof(distributor->gicd_interrupt_priority_regs),
+                                         val, width))
+                return false;
             u32 nbytes = 1u << width;
-            const u8 *prio = (const u8 *)distributor->gicd_interrupt_priority_regs;
-            u64 out = 0;
-
-            for (u32 i = 0; i < nbytes; i++) {
-                if ((first_intid + i) >= sizeof(distributor->gicd_interrupt_priority_regs))
-                    break;
-                out |= (u64)prio[first_intid + i] << (8 * i);
-            }
-            *val = out;
             vgic_log("HV vGIC DEBUG [INFO] [Distributor]: interrupt priority INTID %d..%d = 0x%llx\n",
-                     first_intid, first_intid + nbytes - 1, *val);
+                     first_intid, first_intid + nbytes - 1, val[0]);
             register_handled = true;
         }
         else if ( (register_handled == false) && (relative_addr >= GIC_DIST_ITARGETSR0) && (relative_addr <= GIC_DIST_ITARGETSR254) ) {
@@ -965,14 +960,12 @@ static bool handle_vgic_redist_access(struct exc_info *ctx, u64 addr, u64 *val, 
     u32 value_is_enabler, value_ic_enabler, current_val;
     u32 irq_num;
     u32 reg_num;
-    u32 reg_offset;
     UNUSED(ctx);
     value_ic_enabler = 0;
     value_is_enabler = 0;
     current_val = 0;
     irq_num = 0;
     reg_num = 0;
-    reg_offset = 0;
 
     /* The addressed redistributor frame selects the bank. */
     cpu_num = redist_cpu_ids[frame];
@@ -1368,32 +1361,27 @@ static bool handle_vgic_redist_access(struct exc_info *ctx, u64 addr, u64 *val, 
                 register_handled = true;
                 break;
             case GIC_REDIST_IPRIORITYR0 ... GIC_REDIST_IPRIORITYR3 + 3:
-                // u32 reg_num;
-                reg_num = (relative_addr - GIC_REDIST_IPRIORITYR0) / 4;
-                reg_offset = (relative_addr - GIC_REDIST_IPRIORITYR0) % 4;
-
-                if(reg_offset == 0)
-                    redistributors[cpu_num].sgi_region.gicr_sgi_ipriority_reg[reg_num] = *val;
-                else{
-                    //TODO: handle width
-                    u8 *reg_u8 = (u8 *)&redistributors[cpu_num].sgi_region.gicr_sgi_ipriority_reg[reg_num];
-                    reg_u8 += reg_offset;
-                    *reg_u8 = *val & 0xFF;
-                }
+                /*
+                 * Byte-addressable, like GICD_IPRIORITYR: byte N is the
+                 * priority of SGI N. Honour both the byte offset and the
+                 * access width so a halfword, dword or SIMD write updates
+                 * exactly the bytes it covers.
+                 */
+                if (!gic_priority_write_bytes(
+                        (u8 *)redistributors[cpu_num].sgi_region.gicr_sgi_ipriority_reg,
+                        (u32)(relative_addr - GIC_REDIST_IPRIORITYR0),
+                        sizeof(redistributors[cpu_num].sgi_region.gicr_sgi_ipriority_reg),
+                        val, width))
+                    return false;
                 register_handled = true;
                 break;
             case GIC_REDIST_IPRIORITYR4 ... GIC_REDIST_IPRIORITYR7 + 3:
-                // u32 reg_num;
-                reg_num = (relative_addr - GIC_REDIST_IPRIORITYR4) / 4;
-                reg_offset = (relative_addr - GIC_REDIST_IPRIORITYR4) % 4;
-                if(reg_offset == 0)
-                    redistributors[cpu_num].sgi_region.gicr_ppi_ipriority_reg[reg_num] = *val;
-                else{
-                    //TODO: handle width
-                    u8 *reg_u8 = (u8 *)&redistributors[cpu_num].sgi_region.gicr_ppi_ipriority_reg[reg_num];
-                    reg_u8 += reg_offset;
-                    *reg_u8 = *val & 0xFF;
-                }
+                if (!gic_priority_write_bytes(
+                        (u8 *)redistributors[cpu_num].sgi_region.gicr_ppi_ipriority_reg,
+                        (u32)(relative_addr - GIC_REDIST_IPRIORITYR4),
+                        sizeof(redistributors[cpu_num].sgi_region.gicr_ppi_ipriority_reg),
+                        val, width))
+                    return false;
                 register_handled = true;
                 break;
             default:
@@ -1512,32 +1500,21 @@ static bool handle_vgic_redist_access(struct exc_info *ctx, u64 addr, u64 *val, 
                 register_handled = true;
                 break;
             case GIC_REDIST_IPRIORITYR0 ... GIC_REDIST_IPRIORITYR3 + 3:
-                // u32 reg_num;
-                reg_num = (relative_addr - GIC_REDIST_IPRIORITYR0) / 4;
-                reg_offset = (relative_addr - GIC_REDIST_IPRIORITYR0) % 4;
-
-                if(reg_offset == 0)
-                    *val = redistributors[cpu_num].sgi_region.gicr_sgi_ipriority_reg[reg_num];
-                else{
-                    //TODO: handle width
-                    u8 *reg_u8 = (u8 *)&redistributors[cpu_num].sgi_region.gicr_sgi_ipriority_reg[reg_num];
-                    reg_u8 += reg_offset;
-                    *val = *reg_u8;
-                }
+                if (!gic_priority_read_bytes(
+                        (const u8 *)redistributors[cpu_num].sgi_region.gicr_sgi_ipriority_reg,
+                        (u32)(relative_addr - GIC_REDIST_IPRIORITYR0),
+                        sizeof(redistributors[cpu_num].sgi_region.gicr_sgi_ipriority_reg),
+                        val, width))
+                    return false;
                 register_handled = true;
                 break;
             case GIC_REDIST_IPRIORITYR4 ... GIC_REDIST_IPRIORITYR7 + 3:
-                // u32 reg_num;
-                reg_num = (relative_addr - GIC_REDIST_IPRIORITYR4) / 4;
-                reg_offset = (relative_addr - GIC_REDIST_IPRIORITYR4) % 4;
-                if(reg_offset == 0)
-                    redistributors[cpu_num].sgi_region.gicr_ppi_ipriority_reg[reg_num] = *val;
-                else{
-                    //TODO: handle width
-                    u8 *reg_u8 = (u8 *)&redistributors[cpu_num].sgi_region.gicr_ppi_ipriority_reg[reg_num];
-                    reg_u8 += reg_offset;
-                    *val = *reg_u8;
-                }
+                if (!gic_priority_read_bytes(
+                        (const u8 *)redistributors[cpu_num].sgi_region.gicr_ppi_ipriority_reg,
+                        (u32)(relative_addr - GIC_REDIST_IPRIORITYR4),
+                        sizeof(redistributors[cpu_num].sgi_region.gicr_ppi_ipriority_reg),
+                        val, width))
+                    return false;
                 register_handled = true;
                 break;
             default:

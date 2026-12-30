@@ -616,18 +616,35 @@ class HV(Reloadable):
 
         rfunc, wfunc, base, kwargs = self.vm_hooks[data.id]
 
-        d = data.data
-        if data.flags.WIDTH < 3:
-            d = d[0]
+        width = int(data.flags.WIDTH)
+        # Scalar hooks take and return one integer, so they cover accesses up
+        # to 8 bytes (WIDTH <= 3). Wider SIMD accesses carry multiple 64-bit
+        # words in data.data; refuse them explicitly instead of truncating
+        # to the first word or indexing past a scalar return value.
+        if width > 3:
+            raise NotImplementedError(
+                f"VM hook at {data.addr:#x}: {1 << width}-byte access "
+                f"(width={width}) is not supported by scalar hooks")
+
+        d = int(data.data[0])
 
         if data.flags.WRITE:
-            wfunc(base, data.addr - base, d, 8 << data.flags.WIDTH, **kwargs)
+            if wfunc is None:
+                raise NotImplementedError(
+                    f"VM hook at {data.addr:#x}: write hook is not defined")
+            wfunc(base, data.addr - base, d, 8 << width, **kwargs)
         else:
-            val = rfunc(base, data.addr - base, 8 << data.flags.WIDTH, **kwargs)
-            if not isinstance(val, list) and not isinstance(val, tuple):
-                val = [val]
-            for i in range(1 << max(0, data.flags.WIDTH - 3)):
-                self.p.write64(ctx.data + 16 + 8 * i, val[i])
+            if rfunc is None:
+                raise NotImplementedError(
+                    f"VM hook at {data.addr:#x}: read hook is not defined")
+            val = rfunc(base, data.addr - base, 8 << width, **kwargs)
+            if isinstance(val, (list, tuple)):
+                if len(val) != 1:
+                    raise ValueError(
+                        f"VM hook at {data.addr:#x}: scalar read hook "
+                        f"returned {len(val)} words for a {1 << width}-byte access")
+                val = val[0]
+            self.p.write64(ctx.data + 16, int(val) & 0xffffffffffffffff)
 
         return True
 
