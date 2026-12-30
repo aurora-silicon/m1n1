@@ -948,14 +948,14 @@ bool hv_pa_read(struct exc_info *ctx, u64 addr, u64 *val, int width)
             val[0] = read64(addr);
             break;
         case 4:
-            val[0] = read64(addr);
-            val[1] = read64(addr + 8);
-            break;
         case 5:
-            val[0] = read64(addr);
-            val[1] = read64(addr + 8);
-            val[2] = read64(addr + 16);
-            val[3] = read64(addr + 24);
+        case 6:
+            /*
+             * One u64 per 8 bytes: width 4 = 16 bytes, 5 = 32, 6 = 64.
+             * HV_MAX_RW_WORDS is 8, so val[] holds a full width-6 read.
+             */
+            for (u64 i = 0; i < (1UL << (width - 3)); i++)
+                val[i] = read64(addr + 8 * i);
             break;
         default:
             dprintf("HV: unsupported read width %d\n", width);
