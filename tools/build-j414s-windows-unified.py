@@ -14,6 +14,8 @@ import subprocess
 
 AURORA_BRANCHES = ("main", "j813")
 ALLOWED_BRANCHES = AURORA_BRANCHES
+J873_LINEAGE_BRANCH = "j873"
+J873_LINEAGE_PREFIXES = ("feat/", "fix/")
 FILES = ("m1n1.macho", "m1n1.elf", "m1n1.bin")
 REQUIRED_BINARY_SYMBOLS = {
     "chainload_load",
@@ -212,6 +214,73 @@ def run(root: Path, *args: str) -> str:
     return subprocess.check_output(args, cwd=root, text=True).strip()
 
 
+def run_optional(root: Path, *args: str) -> str | None:
+    completed = subprocess.run(args, cwd=root, capture_output=True, text=True)
+    if completed.returncode:
+        return None
+    return completed.stdout.strip()
+
+
+def j873_lineage_policy(
+    root: Path, branch: str, commit: str
+) -> dict[str, object] | None:
+    if branch != J873_LINEAGE_BRANCH and not branch.startswith(J873_LINEAGE_PREFIXES):
+        return None
+    lineage_head = run_optional(
+        root, "git", "rev-parse", "--verify", J873_LINEAGE_BRANCH
+    )
+    if lineage_head is None:
+        return None
+    if subprocess.run(
+        ["git", "merge-base", "--is-ancestor", lineage_head, commit],
+        cwd=root,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    ).returncode:
+        return None
+    merge_base = run_optional(root, "git", "merge-base", commit, lineage_head)
+    return {
+        "policy": "j873-lineage",
+        "lineage_branch": J873_LINEAGE_BRANCH,
+        "lineage_head": lineage_head,
+        "merge_base": merge_base,
+        "allowed_branch_prefixes": list(J873_LINEAGE_PREFIXES),
+    }
+
+
+def mainline_snapshot(root: Path, commit: str) -> dict[str, object]:
+    main_head = run(root, "git", "rev-parse", "main")
+    merge_base = run_optional(root, "git", "merge-base", commit, main_head)
+    if merge_base is None:
+        snapshot: dict[str, object] = {
+            "head": main_head,
+            "merge_base": None,
+            "relation": "no-common-ancestor",
+            "cherry_distinct_commits": None,
+            "debt_record": "docs/windows-unified-main-update-debt.md",
+        }
+        j873_merge_base = run_optional(
+            root, "git", "merge-base", commit, J873_LINEAGE_BRANCH
+        )
+        if j873_merge_base is not None:
+            snapshot["j873_merge_base"] = j873_merge_base
+        return snapshot
+    main_cherry = run_optional(root, "git", "cherry", commit, main_head)
+    snapshot = {
+        "head": main_head,
+        "merge_base": merge_base,
+        "cherry_distinct_commits": (
+            sum(line.startswith("+") for line in main_cherry.splitlines())
+            if main_cherry is not None
+            else None
+        ),
+        "debt_record": "docs/windows-unified-main-update-debt.md",
+    }
+    if main_cherry is None:
+        snapshot["cherry_relation"] = "unavailable"
+    return snapshot
+
+
 def sha256(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as stream:
@@ -279,9 +348,16 @@ def verify_binary_contract(root: Path, elf: Path, target: str) -> dict[str, obje
 
 def validate(root: Path) -> tuple[str, str, dict[str, str], dict[str, object], dict[str, object]]:
     branch = run(root, "git", "branch", "--show-current")
+    commit = run(root, "git", "rev-parse", "HEAD")
+    branch_policy: dict[str, object] | None = None
     if branch not in ALLOWED_BRANCHES:
-        expected = ", ".join(repr(value) for value in ALLOWED_BRANCHES)
-        raise SystemExit(f"refusing branch {branch!r}; expected one of {expected}")
+        branch_policy = j873_lineage_policy(root, branch, commit)
+        if branch_policy is None:
+            expected = ", ".join(repr(value) for value in ALLOWED_BRANCHES)
+            raise SystemExit(
+                f"refusing branch {branch!r}; expected one of {expected} "
+                f"or a {J873_LINEAGE_BRANCH!r} lineage branch"
+            )
     dirty = run(
         root, "git", "status", "--porcelain=v1", "--untracked-files=all",
         "--ignore-submodules=none",
@@ -291,7 +367,6 @@ def validate(root: Path) -> tuple[str, str, dict[str, str], dict[str, object], d
             f"warning: building modified m1n1 source ({len(dirty.splitlines())} path(s))",
             file=__import__("sys").stderr,
         )
-    commit = run(root, "git", "rev-parse", "HEAD")
     windows_lineage = next(
         (
             candidate
@@ -371,32 +446,37 @@ def validate(root: Path) -> tuple[str, str, dict[str, str], dict[str, object], d
     if len(integration) != 40:
         raise SystemExit("missing integrated dormant BCM4388 transaction commit")
 
-    main_head = run(root, "git", "rev-parse", "main")
-    merge_base = run(root, "git", "merge-base", commit, main_head)
-    main_cherry = run(root, "git", "cherry", commit, main_head)
     provenance: dict[str, object] = {
         "windows_native_aic_ancestor": windows_lineage,
         "bcm4388_dormant_origin": BCM4388_DORMANT_ORIGIN,
         "bcm4388_dormant_integration": integration,
-        "mainline_snapshot": {
-            "head": main_head,
-            "merge_base": merge_base,
-            "cherry_distinct_commits": sum(
-                line.startswith("+") for line in main_cherry.splitlines()
-            ),
-            "debt_record": "docs/windows-unified-main-update-debt.md",
-        },
+        "mainline_snapshot": mainline_snapshot(root, commit),
         "usb_host_role_history": {
             "manual_hpm_role_swap_experiment": USB_ROLE_SWAP_EXPERIMENT,
             "internal_phy_host_handoff": USB_INTERNAL_PHY_HANDOFF,
             "regression_recovery": True,
         },
     }
+    if branch_policy is not None:
+        provenance["branch_policy"] = branch_policy
     source_state = {
         "clean": not bool(dirty),
         "fingerprint": os.environ.get("AURORADBG_SOURCE_FINGERPRINT"),
     }
     return branch, commit, proofs, provenance, source_state
+
+
+def build_directory(output: Path, root: Path) -> Path:
+    """Return the compiler state directory for one resolved source root.
+
+    The Makefile only tracks file times for `.S` files, `kboot_gpu.c`,
+    `src/math` and the Rust static library, so sharing one build directory
+    across checkouts can reuse objects from another tree in an image sealed
+    under this commit. Keep one directory per source root and never seed it
+    from another root's objects.
+    """
+    root_key = hashlib.sha256(str(root).encode("utf-8")).hexdigest()[:12]
+    return output.resolve() / f"work-{root_key}"
 
 
 def main() -> int:
@@ -410,8 +490,14 @@ def main() -> int:
     )
     parser.add_argument("--jobs", type=int, default=max(1, os.cpu_count() or 1))
     parser.add_argument("--validate-only", action="store_true")
+    parser.add_argument(
+        "--source-root",
+        type=Path,
+        default=None,
+        help="source checkout to validate or build (defaults to this script's repository)",
+    )
     args = parser.parse_args()
-    root = Path(__file__).resolve().parents[1]
+    root = (args.source_root or Path(__file__).resolve().parents[1]).resolve()
     branch, commit, proofs, provenance, source_state = validate(root)
     if args.validate_only:
         print(f"Aurora unified m1n1 source: PASS {commit}")
@@ -423,18 +509,7 @@ def main() -> int:
             "AURORADBG_SOURCE_FINGERPRINT must contain the full SHA-256 source identity"
         )
     artifact_root = args.output.resolve() / commit / fingerprint
-    # Compiler state is shared across source commits. `make` still performs
-    # dependency checks, but a new commit no longer starts from an empty tree.
-    build_dir = args.output.resolve() / "work"
-    if not build_dir.is_dir():
-        previous = sorted(
-            (candidate for candidate in args.output.resolve().glob("*/work") if candidate.is_dir()),
-            key=lambda candidate: candidate.stat().st_mtime,
-            reverse=True,
-        )
-        if previous:
-            print(f"Seeding incremental m1n1 build from {previous[0]}")
-            subprocess.run(["cp", "-cR", str(previous[0]), str(build_dir)], check=True)
+    build_dir = build_directory(args.output, root)
     subprocess.run(
         [
             "make",
