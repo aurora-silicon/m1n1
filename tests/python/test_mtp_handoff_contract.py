@@ -21,16 +21,21 @@ class MtpHandoffContractTests(unittest.TestCase):
             "defined(ENABLE_NATIVE_AIC_PASSTHROUGH) && defined(ENABLE_J414S_WINDOWS_MTP_HANDOFF)",
             SOURCE,
         )
-        self.assertIn("if (!platform_is_j414s())", SOURCE)
+        self.assertIn("if (platform_is_j414s())", SOURCE)
+        self.assertIn("else if (platform_is_j813())", SOURCE)
         self.assertIn("bool platform_identity_matches_j414s", IDENTITY)
         self.assertIn("mtp_handoff_init();", HV)
 
     def test_mtp_handoff_uses_the_mtp_dart_and_rtkit_boot_path(self):
-        self.assertIn('dapf_init(MTP_DART_PATH, MTP_DOCKCHANNEL_INDEX)', SOURCE)
-        self.assertIn('dart_init_adt(MTP_DART_PATH, 0, MTP_DOCKCHANNEL_INDEX, false)', SOURCE)
+        self.assertIn('dapf_init(MTP_DART_PATH, MTP_DAPF_REG_INDEX)', SOURCE)
+        self.assertIn('dart_init_adt(MTP_DART_PATH, 0, mtp_platform->dart_stream, false)', SOURCE)
         self.assertIn('rtkit_init("mtp-handoff"', SOURCE)
         self.assertIn("rtkit_set_phys_window(mtp_handoff.rtkit", SOURCE)
         self.assertIn("rtkit_boot_timed(mtp_handoff.rtkit, MTP_READY_TIMEOUT)", SOURCE)
+        self.assertIn(
+            "rtkit_set_buffer_pool(mtp_handoff.rtkit, MTP_RTKIT_POOL_PHYS", SOURCE
+        )
+        self.assertIn("rtkit_set_early_ap_power(mtp_handoff.rtkit, true)", SOURCE)
         rollback = SOURCE.index("static void mtp_handoff_rollback")
         stop = SOURCE.index("asc_cpu_stop(mtp_handoff.asc)", rollback)
         release = SOURCE.index("rtkit_free(mtp_handoff.rtkit)", rollback)
@@ -57,7 +62,10 @@ class MtpHandoffContractTests(unittest.TestCase):
         self.assertIn("J414S_MTP_FIXED_BUFFER_BASE 0x2a9c00000ULL", SOURCE)
         self.assertIn("J414S_MTP_FIXED_BUFFER_SIZE 0x100000ULL", SOURCE)
         self.assertIn(
-            "mtp_handoff.sram_base = J414S_MTP_FIXED_BUFFER_BASE", SOURCE
+            "mtp_handoff.sram_base = mtp_platform->fixed_buffer_base;", SOURCE
+        )
+        self.assertIn(
+            "mtp_handoff.sram_size = mtp_platform->fixed_buffer_size", SOURCE
         )
         self.assertIn("rtkit_set_phys_window(mtp_handoff.rtkit", SOURCE)
 

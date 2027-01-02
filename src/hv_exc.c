@@ -6461,9 +6461,7 @@ void hv_exc_irq(struct exc_info *ctx)
          */
         if (!gic_cpuif_aic_logged[smp_id()]) {
             gic_cpuif_aic_logged[smp_id()] = true;
-            printf("HV: T8142: AIC line %u -> INTID %u at EL2 on CPU %d "
-                   "(hcr 0x%lx)\n",
-                   irq, guest_irq, (int)smp_id(), mrs(HCR_EL2));
+            hv_native_aic_trace_record(HV_NATIVE_AIC_TRACE_AIC_CPUIF, irq, guest_irq);
         }
         hv_gic_cpuif_set_pending(guest_irq);
         return;

@@ -263,6 +263,7 @@ enum hv_native_aic_trace_code {
     HV_NATIVE_AIC_TRACE_WFI_POLICY,
     HV_NATIVE_AIC_TRACE_IRQ_REARM,
     HV_NATIVE_AIC_TRACE_TIMER_REPOST,
+    HV_NATIVE_AIC_TRACE_AIC_CPUIF,
 };
 
 void hv_native_aic_trace_record(u16 code, u64 arg0, u64 arg1);
